@@ -1,0 +1,239 @@
+name: Claude PR fixer (reusable)
+
+# Shared, event-driven Claude Code fixer for pull requests.
+# Each repo calls this with a small stub that owns the triggers, e.g.
+#
+#   on:
+#     pull_request:                 { types: [opened, reopened] }
+#     pull_request_review_comment:  { types: [created] }
+#     workflow_run:                 { workflows: ["Tests"], types: [completed] }
+#   jobs:
+#     fixer:
+#       uses: carriegale2710/carriegale2710/.github/workflows/claude-pr-fixer.yml@main
+#       permissions: { contents: write, pull-requests: write, issues: write,
+#                      actions: read, checks: read, id-token: write }
+#       with:
+#         test-command: bash tests/run-all.sh
+#       secrets:
+#         CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+#
+# The caller's event (github.event_name, github.event) passes straight through,
+# so every check below reads the calling repo's PR, labels and CI run.
+#
+# Jobs:
+#   triage  - one short triage comment when a PR opens or reopens
+#   thread  - fixes a review thread when a human writes "@claude" in it
+#   ci-fix  - ONE attempt to fix a failed CI run (the workflow named in the stub)
+#
+# Kill switch: label a PR "claude-pause" and every job skips it.
+# CI-fix cap: the first attempt adds "claude-ci-fix-tried"; remove it to allow one more.
+#
+# Triggering on pull_request "synchronize" is deliberately OFF in the stub to save
+# Actions minutes and Claude usage (every push would start a run).
+#
+# Auth: the Claude GitHub App token exchange rejects workflows called from another
+# repository ("Workflow validation failed", anthropics/claude-code-action#443).
+# So every job passes the run's own GITHUB_TOKEN as github_token. Side effects:
+# comments and commits show as github-actions[bot], and a push made with that token
+# does not start the caller's CI again (re-run CI by hand to confirm a fix).
+
+on:
+  workflow_call:
+    inputs:
+      setup-command:
+        description: Shell command that installs what the tests need (ci-fix job only). Optional.
+        type: string
+        default: ""
+      test-command:
+        description: Command that runs the repo's tests, e.g. "npm test". Claude may run it without review. No double quotes.
+        type: string
+        default: ""
+      max-turns:
+        description: Claude --max-turns for every job.
+        type: number
+        default: 15
+    secrets:
+      CLAUDE_CODE_OAUTH_TOKEN:
+        description: Claude Code OAuth token from `claude setup-token`.
+        required: true
+
+jobs:
+  triage:
+    # Light triage only, so it does not duplicate CodeRabbit's full review.
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.event.action == 'opened' || github.event.action == 'reopened') &&
+      github.event.pull_request.user.type != 'Bot' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !contains(github.event.pull_request.labels.*.name, 'claude-pause')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: claude-pr-fixer-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Triage with Claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Light triage of this pull request. CodeRabbit does the full code review, so do not repeat it.
+            Read the PR with `gh pr view` and `gh pr diff`, then post ONE top-level comment with `gh pr comment`,
+            at most 8 lines, Australian English:
+            - what the PR changes, in one or two sentences
+            - risk: low, medium or high, with one reason
+            - anything that looks out of scope, or behaviour changes with no test
+            No inline comments. Do not edit, commit or push anything.
+            Follow the repo's CLAUDE.md or AGENTS.md if present. Never read .env files.
+          claude_args: |
+            --max-turns ${{ inputs.max-turns }}
+            --allowedTools "Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
+            --disallowedTools "Edit,Write,MultiEdit,NotebookEdit,Bash(git push:*),Bash(git commit:*)"
+
+  thread:
+    # Only a human with write access writing "@claude" in a review thread.
+    # Bot comments (CodeRabbit, github-actions[bot]) never trigger this, which also stops loops.
+    if: >-
+      github.event_name == 'pull_request_review_comment' &&
+      github.event.comment.user.type != 'Bot' &&
+      contains(github.event.comment.body, '@claude') &&
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association) &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !contains(github.event.pull_request.labels.*.name, 'claude-pause')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: claude-pr-fixer-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Fix review thread with Claude
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          claude_args: |
+            --max-turns ${{ inputs.max-turns }}
+            --append-system-prompt "Work only on this pull request and the review thread that mentioned you. Push fixes to the PR head branch only. Never merge, never force-push, never push to or change the default branch, never rebase. Never resolve a review thread written by a human. Do not touch files unrelated to the thread. Follow the repo's CLAUDE.md or AGENTS.md if present and never read .env files."
+            --disallowedTools "Bash(git push --force:*),Bash(git push -f:*),Bash(git push --force-with-lease:*),Bash(git rebase:*),Bash(git reset --hard:*),Bash(gh pr merge:*)"
+
+  ci-fix:
+    # One fix attempt when the caller's CI workflow fails on a same-repo PR.
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.pull_requests[0] &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch != github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: claude-pr-fixer-${{ github.repository }}-${{ github.event.workflow_run.pull_requests[0].number }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+      checks: read
+      id-token: write
+    steps:
+      - name: Check pause label, attempt cap and freshness
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          pr_json=$(gh api "repos/$REPO/pulls/$PR")
+          state=$(jq -r '.state' <<<"$pr_json")
+          head_sha=$(jq -r '.head.sha' <<<"$pr_json")
+          labels=$(jq -r '.labels[].name' <<<"$pr_json")
+          skip() { echo "Skipping: $1"; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          [ "$state" = "open" ] || skip "PR #$PR is not open"
+          [ "$head_sha" = "$RUN_SHA" ] || skip "PR #$PR has newer commits than the failed run"
+          if grep -qx 'claude-pause' <<<"$labels"; then skip "claude-pause label"; fi
+          if grep -qx 'claude-ci-fix-tried' <<<"$labels"; then skip "already tried once (remove claude-ci-fix-tried to allow another)"; fi
+          # Mark the attempt before Claude runs, so a failing fix cannot loop.
+          gh api -X POST "repos/$REPO/issues/$PR/labels" -f 'labels[]=claude-ci-fix-tried' > /dev/null
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Check out PR branch
+        if: steps.guard.outputs.run == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_branch }}
+          fetch-depth: 0
+
+      - name: Install test dependencies
+        if: steps.guard.outputs.run == 'true' && inputs.setup-command != ''
+        env:
+          SETUP_COMMAND: ${{ inputs.setup-command }}
+        run: bash -c "$SETUP_COMMAND"
+
+      - name: Save failed log for Claude
+        if: steps.guard.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          gh run view "$RUN_ID" --repo "$REPO" --log-failed | tail -n 400 > .claude-ci-failure.log || true
+          echo ".claude-ci-failure.log" >> .git/info/exclude
+
+      - name: Fix CI with Claude
+        if: steps.guard.outputs.run == 'true'
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          additional_permissions: |
+            actions: read
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+            PR HEAD BRANCH: ${{ github.event.workflow_run.head_branch }}
+            FAILED WORKFLOW: ${{ github.event.workflow_run.name }}
+            FAILED RUN: ${{ github.event.workflow_run.html_url }}
+            TEST COMMAND: ${{ inputs.test-command || 'not given; find it in the failed log or the CI workflow file' }}
+
+            The CI workflow above failed on this PR. Make ONE attempt to fix it.
+            The failed job log is in .claude-ci-failure.log. Reproduce with the test command.
+            Fix the cause in the PR's own changes, run the tests again, then commit and push to the PR head branch
+            with `git push origin HEAD:<PR HEAD BRANCH>`. Say in a `gh pr comment` that CI needs a manual re-run,
+            because your push does not start it.
+            If the failure is unrelated to this PR, flaky, or needs a decision, change nothing and post one short
+            `gh pr comment` saying what failed and why you left it.
+            Rules: work only on this PR. Never merge, never force-push, never push to or change the default branch,
+            never rebase. Never resolve a review thread written by a human. Do not touch unrelated files.
+            Never skip, disable or delete a test to make CI pass.
+            Follow the repo's CLAUDE.md or AGENTS.md if present and never read .env files.
+          claude_args: |
+            --max-turns ${{ inputs.max-turns }}
+            --allowedTools "Edit,Write,Read,Glob,Grep,${{ inputs.test-command != '' && format('Bash({0}),', inputs.test-command) || '' }}Bash(git status:*),Bash(git diff:*),Bash(git add:*),Bash(git commit:*),Bash(git push origin HEAD:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
+            --disallowedTools "Bash(git push --force:*),Bash(git push -f:*),Bash(git push --force-with-lease:*),Bash(git rebase:*),Bash(git reset --hard:*),Bash(gh pr merge:*)"
